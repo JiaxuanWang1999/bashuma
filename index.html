@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>八数码搜索全算法对比 - 树状方格版</title>
+    <style>
+        body { margin: 0; font-family: 'Segoe UI', Tahoma, sans-serif; overflow: hidden; background: #f0f2f5; }
+        #controls { position: absolute; top: 20px; left: 20px; z-index: 10; background: white; padding: 15px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.15); width: 260px; }
+        .btn { width: 100%; padding: 10px; margin: 4px 0; border: none; border-radius: 4px; cursor: pointer; color: white; font-weight: bold; transition: 0.2s; }
+        .btn-step { background: #3498db; }
+        .btn-auto { background: #2ecc71; }
+        .btn-reset { background: #e74c3c; }
+        .algo-select { width: 100%; padding: 10px; margin: 10px 0; border-radius: 4px; border: 1px solid #ddd; }
+        #info { font-size: 13px; line-height: 1.6; color: #34495e; margin-top: 10px; padding-top: 10px; border-top: 1px solid #eee; }
+        canvas { cursor: move; background: #f4f7f6; }
+        .tag { position: absolute; bottom: 20px; right: 20px; background: rgba(0,0,0,0.6); color: white; padding: 6px 15px; border-radius: 20px; font-size: 12px; }
+        h3 { margin: 0 0 10px 0; color: #2c3e50; font-size: 18px; }
+    </style>
+</head>
+<body>
+
+<div id="controls">
+    <h3>搜索算法演示</h3>
+    
+    <label style="font-size: 12px; color: #666;">选择搜索策略：</label>
+    <select id="algoType" class="algo-select" onchange="reset()">
+        <option value="AStar">A* 算法 (启发式)</option>
+        <option value="BFS">宽度优先搜索 (BFS)</option>
+        <option value="DFS">深度优先搜索 (DFS)</option>
+    </select>
+
+    <button class="btn btn-step" onclick="step()">单步执行 (Step)</button>
+    <button class="btn btn-auto" id="autoBtn" onclick="toggleAuto()">自动运行 (Auto)</button>
+    <button class="btn btn-reset" onclick="reset()">重置画布</button>
+    
+    <div id="info">
+        状态: <span id="status" style="font-weight:bold;">就绪</span><br>
+        待探索 (Open): <span id="openCount">1</span><br>
+        已探索 (Closed): <span id="closedCount">0</span><br>
+        当前最大深度: <span id="maxDepth">0</span>
+    </div>
+</div>
+
+<div class="tag">滚轮缩放 | 拖拽移动 | 节点显示 3x3 状态</div>
+<canvas id="treeCanvas"></canvas>
+
+<script>
+/**
+ * 初始状态：2 3456718，顺时针方向，2/3间空，8在中间[cite: 1]
+ * 索引映射:
+ * 0:2, 1:0, 2:3
+ * 3:7, 4:8, 5:4
+ * 6:6, 7:1, 8:5
+ */
+const INITIAL = [2, 0, 3, 7, 8, 4, 6, 1, 5]; 
+const GOAL = [1, 2, 3, 8, 0, 4, 7, 6, 5]; 
+
+let openList = [];
+let closedList = new Set();
+let treeNodes = [];
+let isSolved = false;
+let autoInterval = null;
+
+// 画布属性
+let scale = 0.7, offsetX = 0, offsetY = 60;
+let isDragging = false, lastX, lastY;
+const canvas = document.getElementById('treeCanvas');
+const ctx = canvas.getContext('2d');
+
+class Node {
+    constructor(state, parent = null) {
+        this.state = [...state];
+        this.parent = parent;
+        this.g = parent ? parent.g + 1 : 0;
+        this.id = state.toString();
+        this.isPath = false;
+        
+        // 计算 A* 所需的 h 值 (曼哈顿距离)
+        this.h = this.calcManhattan();
+        this.f = this.g + this.h;
+        
+        // 绘图位置
+        this.x = 0;
+        this.y = this.g * 140; 
+    }
+
+    calcManhattan() {
+        let d = 0;
+        for(let i=0; i<9; i++) {
+            if(this.state[i] === 0) continue;
+            let targetIdx = GOAL.indexOf(this.state[i]);
+            d += Math.abs(Math.floor(i/3) - Math.floor(targetIdx/3)) + 
+                 Math.abs((i%3) - (targetIdx%3));
+        }
+        return d;
+    }
+}
+
+function init() {
+    window.onresize = resize;
+    resize();
+    reset();
+    
+    // 交互逻辑
+    canvas.onmousedown = e => { isDragging = true; lastX = e.clientX; lastY = e.clientY; };
+    window.onmousemove = e => {
+        if(!isDragging) return;
+        offsetX += e.clientX - lastX; offsetY += e.clientY - lastY;
+        lastX = e.clientX; lastY = e.clientY; draw();
+    };
+    window.onmouseup = () => isDragging = false;
+    canvas.onwheel = e => { scale *= e.deltaY > 0 ? 0.9 : 1.1; draw(); };
+}
+
+function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    offsetX = canvas.width / 2;
+    draw();
+}
+
+function reset() {
+    isSolved = false;
+    if(autoInterval) toggleAuto();
+    const root = new Node(INITIAL);
+    openList = [root];
+    closedList = new Set();
+    treeNodes = [root];
+    document.getElementById('status').innerText = "就绪";
+    document.getElementById('status').style.color = "#2c3e50";
+    updateUI();
+    draw();
+}
+
+function step() {
+    if(isSolved || openList.length === 0) return;
+
+    const type = document.getElementById('algoType').value;
+    let current;
+
+    // 根据算法选择弹出节点的方式
+    if (type === "BFS") {
+        current = openList.shift(); // 先进先出 (队列)
+    } else if (type === "DFS") {
+        current = openList.pop();   // 后进先出 (栈)
+    } else {
+        openList.sort((a,b) => a.f - b.f); // 优先级排序
+        current = openList.shift();
+    }
+    
+    if(closedList.has(current.id)) return step();
+    closedList.add(current.id);
+
+    if(current.id === GOAL.toString()) {
+        isSolved = true;
+        markPath(current);
+        document.getElementById('status').innerText = "目标达成！";
+        document.getElementById('status').style.color = "#2ecc71";
+        draw();
+        return;
+    }
+
+    expand(current);
+    updateUI();
+    draw();
+}
+
+function expand(node) {
+    const idx = node.state.indexOf(0);
+    const x = idx % 3, y = Math.floor(idx / 3);
+    const moves = [[0,1],[0,-1],[1,0],[-1,0]];
+    
+    moves.forEach(([dx, dy]) => {
+        const nx = x+dx, ny = y+dy;
+        if(nx>=0 && nx<3 && ny>=0 && ny<3) {
+            let nextS = [...node.state];
+            let nIdx = ny*3 + nx;
+            [nextS[idx], nextS[nIdx]] = [nextS[nIdx], nextS[idx]];
+            
+            if(!closedList.has(nextS.toString())) {
+                const child = new Node(nextS, node);
+                openList.push(child);
+                treeNodes.push(child);
+            }
+        }
+    });
+}
+
+function markPath(node) {
+    let c = node;
+    while(c) { c.isPath = true; c = c.parent; }
+}
+
+function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
+
+    // 树布局计算
+    const depths = {};
+    treeNodes.forEach(n => {
+        if(!depths[n.g]) depths[n.g] = 0;
+        const count = treeNodes.filter(x => x.g === n.g).length;
+        n.x = (depths[n.g] - (count-1)/2) * 160;
+        depths[n.g]++;
+    });
+
+    // 画线
+    treeNodes.forEach(n => {
+        if(n.parent) {
+            ctx.beginPath();
+            ctx.moveTo(n.x, n.y);
+            ctx.lineTo(n.parent.x, n.parent.y);
+            ctx.strokeStyle = n.isPath ? "#2ecc71" : "#dcdde1";
+            ctx.lineWidth = n.isPath ? 4 : 1;
+            ctx.stroke();
+        }
+    });
+
+    // 画方格节点
+    treeNodes.forEach(n => drawNodeBox(n));
+    ctx.restore();
+}
+
+function drawNodeBox(node) {
+    const s = 70; // 方格尺寸
+    const cs = s/3;
+    const x = node.x - s/2;
+    const y = node.y - s/2;
+
+    // 绘制容器
+    ctx.fillStyle = "white";
+    ctx.shadowBlur = 10; ctx.shadowColor = "rgba(0,0,0,0.05)";
+    ctx.fillRect(x, y, s, s);
+    ctx.shadowBlur = 0;
+
+    // 边框
+    ctx.strokeStyle = node.isPath ? "#2ecc71" : (openList.includes(node) ? "#3498db" : "#2c3e50");
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, s, s);
+
+    // 数字内容
+    ctx.font = "bold 12px Arial";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    node.state.forEach((v, i) => {
+        const cx = x + (i%3)*cs + cs/2;
+        const cy = y + Math.floor(i/3)*cs + cs/2;
+        if(v !== 0) {
+            ctx.fillStyle = "#2c3e50";
+            ctx.fillText(v, cx, cy);
+        } else {
+            ctx.fillStyle = "#eee";
+            ctx.fillRect(x+(i%3)*cs + 2, y+Math.floor(i/3)*cs + 2, cs-4, cs-4);
+        }
+    });
+}
+
+function toggleAuto() {
+    const b = document.getElementById('autoBtn');
+    if(autoInterval) {
+        clearInterval(autoInterval); autoInterval = null;
+        b.innerText = "自动运行 (Auto)"; b.style.background = "#2ecc71";
+    } else {
+        autoInterval = setInterval(step, 80);
+        b.innerText = "停止运行"; b.style.background = "#f39c12";
+    }
+}
+
+function updateUI() {
+    document.getElementById('openCount').innerText = openList.length;
+    document.getElementById('closedCount').innerText = closedList.size;
+    const maxG = treeNodes.length > 0 ? Math.max(...treeNodes.map(n => n.g)) : 0;
+    document.getElementById('maxDepth').innerText = maxG;
+}
+
+init();
+</script>
+</body>
+</html>
